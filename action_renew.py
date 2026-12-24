@@ -166,7 +166,20 @@ def solve_turnstile(page, timeout_s=60, stage="Turnstile"):
 
 ALCHA_STATUS_JS = """() => {
     const norm = v => (v == null ? '' : String(v).trim());
-    const widget = document.querySelector('altcha-widget');
+    // 收集所有 altcha-widget（含打开的 shadow 树），优先挑可见且尺寸正常的那个
+    function collectAll(root, acc) {
+        root.querySelectorAll('altcha-widget').forEach(e => acc.push(e));
+        for (const el of root.querySelectorAll('*')) {
+            if (el.shadowRoot) collectAll(el.shadowRoot, acc);
+        }
+        return acc;
+    }
+    const widgets = collectAll(document, []);
+    const visWidgets = widgets.filter(w => {
+        const r = w.getBoundingClientRect();
+        return r.width > 80 && r.height > 15 && getComputedStyle(w).display !== 'none' && getComputedStyle(w).visibility !== 'hidden';
+    });
+    const widget = visWidgets[0] || widgets[0] || null;
     const inputs = [...document.querySelectorAll('input[name="altcha"], textarea[name="altcha"], input[name*="altcha" i], textarea[name*="altcha" i]')];
     const filled = inputs.find(i => norm(i.value).length > 0);
     const sr = widget ? widget.shadowRoot : null;
@@ -191,7 +204,33 @@ ALCHA_STATUS_JS = """() => {
         }
     }
     const wr = widget ? widget.getBoundingClientRect() : null;
-    return { exists: !!widget || inputs.length > 0, solved, verifying, state, cbPos, wRect: wr ? { x: wr.x, y: wr.y, w: wr.width, h: wr.height } : null, valueLen: hiddenVal.length };
+    const hasVisibleWidget = visWidgets.length > 0;
+    // JS 原生触发 shadow checkbox（确保触发 change 事件）
+    if (hasVisibleWidget && widget && widget.shadowRoot) {
+        const c = widget.shadowRoot.querySelector('input[type="checkbox"]');
+        if (c) window.__altchaCbFound = true;
+    }
+    return { exists: hasVisibleWidget || (wr && wr.width > 0), solved, verifying, state, cbPos, wRect: (wr && wr.width > 0) ? { x: wr.x, y: wr.y, w: wr.width, h: wr.height } : null, valueLen: hiddenVal.length, widgetCount: widgets.length, hasVisibleWidget };
+}"""
+
+ALTCHA_JS_CLICK = """() => {
+    function collectAll(root, acc) {
+        root.querySelectorAll('altcha-widget').forEach(e => acc.push(e));
+        for (const el of root.querySelectorAll('*')) { if (el.shadowRoot) collectAll(el.shadowRoot, acc); }
+        return acc;
+    }
+    const ws = collectAll(document, []).filter(w => { const r = w.getBoundingClientRect(); return r.width > 80 && r.height > 15; });
+    for (const w of ws) {
+        if (w.shadowRoot) {
+            const cb = w.shadowRoot.querySelector('input[type="checkbox"]');
+            if (cb && !cb.checked) { cb.click(); return 'cb.click'; }
+            const lb = w.shadowRoot.querySelector('label');
+            if (lb) { lb.click(); return 'label.click'; }
+        }
+        w.click();
+        return 'widget.click';
+    }
+    return 'none';
 }"""
 
 
@@ -209,7 +248,7 @@ def solve_altcha(page, max_attempts=12, timeout_s=120):
             continue
         if st["exists"]:
             saw_altcha = True
-        desc = f"state={st['state']} solved={st['solved']} verifying={st['verifying']} valLen={st['valueLen']}"
+        desc = f"state={st['state']} solved={st['solved']} verifying={st['verifying']} valLen={st['valueLen']} visWidgets={st.get('hasVisibleWidget')} totalWidgets={st.get('widgetCount')}"
         if st["exists"] and desc != last_desc:
             log(f"[ALTCHA] {desc}")
             last_desc = desc
@@ -241,6 +280,9 @@ def solve_altcha(page, max_attempts=12, timeout_s=120):
             page.mouse.move(cx - 30, cy + 15, steps=6)
             time.sleep(0.15)
             page.mouse.click(cx, cy)
+            time.sleep(0.4)
+            jres = page.evaluate(ALTCHA_JS_CLICK)
+            log(f"[ALTCHA] JS 辅助触发: {jres} 坐标=({int(cx)},{int(cy)})")
         except Exception as e:
             log(f"[ALTCHA] 点击异常: {e}")
         clicks += 1
@@ -407,6 +449,7 @@ def process_user(browser, user):
                 log("模态框未出现，重试...")
                 continue
 
+            shot(page, f"{safe}_modal_{attempt}.png")
             altcha_ok = solve_altcha(page, max_attempts=12, timeout_s=120)
             if not altcha_ok:
                 log("ALTCHA 未通过，刷新重试...")
