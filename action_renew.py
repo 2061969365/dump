@@ -121,9 +121,52 @@ TS_BOX_JS = """() => {
 }"""
 
 
+def find_ts_boxes(page):
+    """从 Playwright 帧树拿 Turnstile iframe 坐标（可穿透 shadow DOM），DOM 查询兜底。"""
+    boxes = []
+    try:
+        for f in page.frames:
+            if "challenges.cloudflare.com" in (f.url or ""):
+                try:
+                    el = f.frame_element()
+                    b = el.bounding_box() if el else None
+                    if b and b["width"] >= 100 and b["height"] >= 20:
+                        boxes.append({"x": b["x"], "y": b["y"], "w": b["width"], "h": b["height"]})
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    if boxes:
+        return boxes
+    try:
+        b = page.evaluate(TS_BOX_JS)
+        if b:
+            boxes.append(b)
+    except Exception:
+        pass
+    return boxes
+
+
+def try_click_ts_frame(page):
+    """在 Turnstile iframe 内直接点击复选框（若 DOM 可访问）；否则返回 False 走坐标点击。"""
+    for f in page.frames:
+        if "challenges.cloudflare.com" not in (f.url or ""):
+            continue
+        for sel in ('input[type="checkbox"]', '[role="checkbox"]', 'label'):
+            try:
+                loc = f.locator(sel).first
+                if loc.count() > 0:
+                    loc.click(timeout=3000)
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 def solve_turnstile(page, timeout_s=60, stage="Turnstile"):
     end = time.time() + timeout_s
     attempt = 0
+    first_seen = None
     log(f"[{stage}] 检测并尝试通过 Turnstile...")
     # 先给自动通过一点时间
     while time.time() < end:
@@ -132,20 +175,30 @@ def solve_turnstile(page, timeout_s=60, stage="Turnstile"):
             if tlen > 20:
                 log(f"[{stage}] ✅ Turnstile token len={tlen}")
                 return True
-            box = page.evaluate(TS_BOX_JS)
-            if box:
-                offset = 27 if attempt % 3 != 2 else 96
-                x, y = box["x"] + offset, box["y"] + box["h"] / 2
-                try:
-                    page.mouse.move(x - 45, y + 20, steps=8)
-                    time.sleep(0.15)
-                    page.mouse.move(x, y, steps=5)
-                    page.mouse.click(x, y)
-                except Exception:
-                    pass
-                log(f"[{stage}] 点击复选框 ({int(x)},{int(y)}) 第 {attempt + 1} 次")
+            boxes = find_ts_boxes(page)
+            if boxes:
+                if first_seen is None:
+                    first_seen = time.time()
+                    time.sleep(2)  # 等组件进入可交互状态再点
+                if time.time() - first_seen < 3:
+                    time.sleep(0.5)
+                    continue
+                box = boxes[0]
+                if attempt % 3 == 0 and try_click_ts_frame(page):
+                    log(f"[{stage}] iframe 内点击复选框")
+                else:
+                    offset = 27 if attempt % 3 != 2 else min(95, box["w"] * 0.3)
+                    x, y = box["x"] + offset, box["y"] + box["h"] / 2
+                    try:
+                        page.mouse.move(x - 45, y + 20, steps=8)
+                        time.sleep(0.15)
+                        page.mouse.move(x, y, steps=5)
+                        page.mouse.click(x, y)
+                    except Exception:
+                        pass
+                    log(f"[{stage}] 点击复选框 ({int(x)},{int(y)}) 第 {attempt + 1} 次")
                 attempt += 1
-                for _ in range(6):
+                for _ in range(8):
                     time.sleep(1)
                     if page.evaluate(TOKEN_CHECK_JS) > 20:
                         log(f"[{stage}] ✅ Turnstile 已通过 (token len={page.evaluate(TOKEN_CHECK_JS)})")
@@ -368,7 +421,23 @@ def process_user(browser, user):
 
         has_form = page.locator('input[type="email"], input[name*="email" i]').count() > 0
         if has_form or "/login" in page.url:
-            solve_turnstile(page, 60, "登录阶段")
+            ts_ok = False
+            for login_try in range(1, 4):
+                if login_try > 1:
+                    log(f"[登录阶段] Turnstile 未通过，刷新登录页重试 ({login_try}/3)...")
+                    try:
+                        page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+                    except Exception:
+                        pass
+                    time.sleep(3)
+                ts_ok = solve_turnstile(page, 60, "登录阶段")
+                if ts_ok:
+                    break
+                time.sleep(2)
+            if not ts_ok:
+                log(f"::error::用户 {username} 登录 Turnstile 连续 3 次未通过")
+                send_tg(f"❌ *{escape_md(username)}*\n登录 Turnstile 连续 3 次未通过", shot(page, f"{safe}_turnstile_fail.png"))
+                return False
             email_ok = fill_input(page, ['input[type="email"]', 'input[name*="email" i]', 'input[name="username"]'], username, "Email")
             pass_ok = fill_input(page, ['input[type="password"]'], user["password"], "Password")
             if not email_ok or not pass_ok:
