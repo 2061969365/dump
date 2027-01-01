@@ -634,7 +634,7 @@ def main():
         return 1
     log(f"共 {len(users)} 个用户")
     proxy = parse_proxy()
-    camou_kwargs = {"headless": False, "humanize": True, "geoip": True, "locale": "en-US", "i_know_what_im_doing": True}
+    camou_kwargs = {"headless": False, "humanize": True, "geoip": True, "locale": "en-US", "os": "windows", "i_know_what_im_doing": True}
     if proxy:
         camou_kwargs["proxy"] = proxy
 
